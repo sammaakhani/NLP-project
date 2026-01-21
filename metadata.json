@@ -1,0 +1,5 @@
+{
+  "name": "NLPAssist+ Full-Local",
+  "description": "An on-premise RAG system using local embeddings and a private LLM instance (TinyLlama) for 100% privacy and API-independence.",
+  "requestFramePermissions": []
+}
