@@ -10,11 +10,13 @@ from pydantic import BaseModel
 import numpy as np
 from sentence_transformers import SentenceTransformer
 from transformers import pipeline
-from functools import lru_cache
 
-# --- Configuration & Logging ---
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger("NLPAssist-Local")
+# --- Configuration & Advanced Logging ---
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+)
+logger = logging.getLogger("NLPAssist-Backend")
 
 app = FastAPI(title="NLPAssist+ Local RAG Service")
 
@@ -26,22 +28,32 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# 1. Initialize Embedding Model (Sentence Transformers)
-# Runs locally on CPU/GPU
-logger.info("Loading Embedding Model: all-MiniLM-L6-v2")
-embed_model = SentenceTransformer('all-MiniLM-L6-v2')
+# --- Global State ---
+query_cache: Dict[str, Dict] = {}
+is_embedding_ready = False
+is_llm_ready = False
 
-# 2. Initialize Local LLM (TinyLlama - 1.1B Parameters)
-# NO API REQUIRED. This downloads and runs the model locally.
-# TinyLlama is ideal for student projects as it runs on standard laptops.
-logger.info("Loading Local LLM: TinyLlama-1.1B-Chat-v1.0")
+# 1. Initialize Embedding Model
+logger.info("Initializing SentenceTransformer: all-MiniLM-L6-v2...")
+try:
+    embed_model = SentenceTransformer('all-MiniLM-L6-v2')
+    is_embedding_ready = True
+    logger.info("Embedding model loaded successfully.")
+except Exception as e:
+    logger.error(f"Failed to load embedding model: {e}")
+    embed_model = None
+
+# 2. Initialize Local LLM (TinyLlama)
+logger.info("Initializing Local LLM: TinyLlama-1.1B-Chat-v1.0 (First run will download weights)...")
 try:
     generator = pipeline(
         "text-generation", 
         model="TinyLlama/TinyLlama-1.1B-Chat-v1.0", 
         torch_dtype=torch.float32, 
-        device=-1 # Set to 0 if GPU is available
+        device=-1 
     )
+    is_llm_ready = True
+    logger.info("Local LLM loaded successfully.")
 except Exception as e:
     logger.error(f"Failed to load local LLM: {e}")
     generator = None
@@ -65,6 +77,7 @@ class QueryResponse(BaseModel):
     answer: str
     sources: List[Source]
     confidence: float
+    cached: bool = False
 
 # --- Local Vector Store ---
 class VectorStore:
@@ -73,7 +86,9 @@ class VectorStore:
         self.embeddings = []
 
     def add_document(self, doc_id: str, title: str, content: str):
-        # Recursive Character Chunking
+        if not is_embedding_ready:
+            return 0
+        start_time = time.time()
         chunk_size = 400
         overlap = 50
         text = content.replace('\n', ' ')
@@ -88,7 +103,6 @@ class VectorStore:
                 "text": chunk_text
             })
         
-        # Local Embedding Generation
         texts = [c["text"] for c in new_chunks]
         embeddings = embed_model.encode(texts)
         
@@ -98,30 +112,26 @@ class VectorStore:
         else:
             self.embeddings = np.vstack([self.embeddings, embeddings])
         
+        logger.info(f"Ingested '{title}': {len(new_chunks)} chunks in {time.time() - start_time:.2f}s")
         return len(new_chunks)
 
     def search(self, query: str, k: int = 3) -> List[Source]:
-        if not self.chunks:
+        if not self.chunks or not is_embedding_ready:
             return []
             
         query_vec = embed_model.encode([query])[0]
-        
-        # Cosine Similarity via NumPy
-        norm_query = query_vec / np.linalg.norm(query_vec)
-        norm_embeddings = self.embeddings / np.linalg.norm(self.embeddings, axis=1, keepdims=True)
+        norm_query = query_vec / (np.linalg.norm(query_vec) + 1e-9)
+        norm_embeddings = self.embeddings / (np.linalg.norm(self.embeddings, axis=1, keepdims=True) + 1e-9)
         
         similarities = np.dot(norm_embeddings, norm_query)
         top_indices = np.argsort(similarities)[-k:][::-1]
         
-        results = []
-        for idx in top_indices:
-            results.append(Source(
-                id=self.chunks[idx]["id"],
-                docTitle=self.chunks[idx]["docTitle"],
-                snippet=self.chunks[idx]["text"],
-                score=float(similarities[idx])
-            ))
-        return results
+        return [Source(
+            id=self.chunks[idx]["id"],
+            docTitle=self.chunks[idx]["docTitle"],
+            snippet=self.chunks[idx]["text"],
+            score=float(similarities[idx])
+        ) for idx in top_indices]
 
 vector_store = VectorStore()
 
@@ -129,73 +139,50 @@ vector_store = VectorStore()
 
 @app.post("/api/ingest")
 async def ingest_document(doc: DocumentIn):
-    try:
-        logger.info(f"Indexing Document: {doc.title}")
-        num_chunks = vector_store.add_document(doc.id, doc.title, doc.content)
-        return {"status": "success", "chunks": num_chunks, "mode": "local"}
-    except Exception as e:
-        logger.error(f"Ingestion error: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
+    if not is_embedding_ready:
+        raise HTTPException(status_code=503, detail="Embedding model still loading...")
+    num_chunks = vector_store.add_document(doc.id, doc.title, doc.content)
+    return {"status": "success", "chunks": num_chunks}
 
 @app.post("/api/ask", response_model=QueryResponse)
 async def ask_question(payload: QueryIn):
-    if not generator:
-         raise HTTPException(status_code=503, detail="Local LLM not loaded")
-         
-    query = payload.query
+    query = payload.query.strip().lower()
     
-    # 1. Retrieval Phase
-    sources = vector_store.search(query)
+    if query in query_cache:
+        return QueryResponse(**query_cache[query], cached=True)
+
+    if not is_llm_ready:
+         raise HTTPException(status_code=503, detail="Local LLM weights still loading. Please wait.")
+         
+    sources = vector_store.search(payload.query)
     
     if not sources:
-        return QueryResponse(
-            answer="I searched the local knowledge base but found no relevant context to answer this question.",
-            sources=[],
-            confidence=0.0
-        )
+        return QueryResponse(answer="No context found locally.", sources=[], confidence=0.0)
 
-    # 2. Generation Phase (Local LLM)
-    context_text = "\n".join([f"Document [{s.docTitle}]: {s.snippet}" for s in sources])
-    
-    # Chat Template for TinyLlama
-    prompt = f"<|system|>\nYou are a helpful assistant for IQRA University. Use the provided context to answer the user's question. Be concise and strictly factual. If the context doesn't contain the answer, say you don't know.\n\nCONTEXT:\n{context_text}<|user|>\n{query}<|assistant|>\n"
+    context_text = "\n".join([f"Source: {s.snippet}" for s in sources])
+    prompt = f"<|system|>\nYou are a local AI for IQRA University. Answer concisely.\nCONTEXT:\n{context_text}<|user|>\n{payload.query}<|assistant|>\n"
     
     try:
-        start_time = time.time()
-        outputs = generator(
-            prompt, 
-            max_new_tokens=200, 
-            do_sample=True, 
-            temperature=0.7, 
-            top_k=50, 
-            top_p=0.95
-        )
-        
-        full_text = outputs[0]["generated_text"]
-        # Extract only the assistant's part
-        answer = full_text.split("<|assistant|>\n")[-1].strip()
-        
-        gen_time = time.time() - start_time
-        logger.info(f"Local Inference completed in {gen_time:.2f}s")
-
+        outputs = generator(prompt, max_new_tokens=150, temperature=0.2)
+        answer = outputs[0]["generated_text"].split("<|assistant|>\n")[-1].strip()
         confidence = sum([s.score for s in sources]) / len(sources)
         
-        return QueryResponse(
-            answer=answer,
-            sources=sources,
-            confidence=confidence
-        )
+        result = {"answer": answer, "sources": sources, "confidence": confidence}
+        query_cache[query] = result
+        return QueryResponse(**result, cached=False)
     except Exception as e:
-        logger.error(f"Local Generation Error: {str(e)}")
-        raise HTTPException(status_code=500, detail="Local generation failed")
+        logger.error(f"Generation error: {e}")
+        raise HTTPException(status_code=500, detail="Inference failed.")
 
 @app.get("/api/health")
 async def health():
     return {
         "status": "online", 
-        "embeddings": "all-MiniLM-L6-v2", 
-        "llm": "TinyLlama-1.1B-Chat (Local)",
-        "device": "CPU"
+        "ready": is_embedding_ready and is_llm_ready,
+        "llm_status": "Ready" if is_llm_ready else "Downloading Weights...",
+        "embed_status": "Ready" if is_embedding_ready else "Initializing...",
+        "device": "CPU",
+        "cache_size": len(query_cache)
     }
 
 if __name__ == "__main__":
